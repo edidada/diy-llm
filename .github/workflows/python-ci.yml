@@ -1,0 +1,135 @@
+# Python CI：编译 coursework 下的 Python 代码
+#   1) compileall 语法编译全部 .py
+#   2) 把带 pyproject.toml 的包打成 wheel（编译成库）并校验可 import
+#   3) 直接运行仅依赖 CPU/标准库的脚本（数据管线 demo、Scaling Law 拟合）
+# 仅在 GitHub Actions 的 ubuntu-latest 上运行，不依赖 GPU。
+name: Python CI (build libs & run demos)
+
+on:
+  push:
+    branches: [edidada/main]
+    paths:
+      - 'coursework/**'
+      - '.github/workflows/python-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Compile all coursework Python sources (syntax check)
+        run: python -m compileall -q -f coursework
+
+      - name: Build wheels for coursework packages
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip build setuptools wheel
+          mkdir -p dist
+          python -m build --wheel --no-isolation --outdir dist/assignment2-systems coursework/assignment2-systems
+          python -m build --wheel --no-isolation --outdir dist/cs336-basics coursework/assignment4-data/cs336-basics
+          python -m build --wheel --no-isolation --outdir dist/cs336-data coursework/assignment4-data
+          python -m build --wheel --no-isolation --outdir dist/alignment coursework/assignment5-alignment
+
+      - name: Verify wheels (zip integrity + package content)
+        run: |
+          python - <<'PY'
+          import pathlib, sys, zipfile
+
+          expected = {
+              "assignment2-systems": "cs336_basics/__init__.py",
+              "cs336-basics": "cs336_basics/__init__.py",
+              "cs336-data": "cs336_data/__init__.py",
+              "alignment": "cs336_alignment/__init__.py",
+          }
+          ok = True
+          for sub, marker in expected.items():
+              wheels = sorted(pathlib.Path("dist", sub).glob("*.whl"))
+              if len(wheels) != 1:
+                  print(f"FAIL {sub}: expected 1 wheel, got {wheels}")
+                  ok = False
+                  continue
+              wheel = wheels[0]
+              with zipfile.ZipFile(wheel) as z:
+                  bad = z.testzip()
+                  names = z.namelist()
+              py_files = [n for n in names if n.endswith(".py")]
+              print(f"{sub}: {wheel.name} zip_ok={bad is None} py_files={len(py_files)}")
+              if bad is not None or marker not in names or len(py_files) < 2:
+                  print(f"FAIL {sub}: marker={marker} present={marker in names}")
+                  ok = False
+          sys.exit(0 if ok else 1)
+          PY
+
+      - name: Install each wheel into an isolated target and import it
+        run: |
+          set -euo pipefail
+          while IFS=':' read -r sub mod; do
+            target="$RUNNER_TEMP/site-$sub"
+            rm -rf "$target"
+            python -m pip install --quiet --no-deps --target "$target" dist/"$sub"/*.whl
+            PYTHONPATH="$target" python -c "import $mod, sys; print('IMPORT OK:', '$mod ->', sys.modules['$mod'].__file__)"
+          done <<'EOF'
+          assignment2-systems:cs336_basics
+          cs336-basics:cs336_basics
+          cs336-data:cs336_data
+          alignment:cs336_alignment
+          EOF
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: coursework-wheels
+          path: dist/
+          if-no-files-found: error
+
+      - name: Run mini data pipeline demo (stdlib only)
+        run: |
+          set -euo pipefail
+          cd coursework/assignment4-data/examples/mini_data_pipeline
+          python pipeline.py --output-dir "$RUNNER_TEMP/pipeline_out"
+          python - "$RUNNER_TEMP/pipeline_out" <<'PY'
+          import json, pathlib, sys
+          out = pathlib.Path(sys.argv[1])
+          lines = [l for l in (out / "cleaned.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+          summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+          print("cleaned lines:", len(lines))
+          for stage in summary["stages"]:
+              print(f"  {stage['name']}: {stage['before']['records']} -> {stage['after']['records']} (removed {stage['removed_records']})")
+          assert len(lines) > 0, "cleaned.jsonl is empty"
+          assert summary["cleaned_output"]["records"] == len(lines), "summary record count mismatch"
+          PY
+
+      - name: Run Scaling Law fitting demo (numpy/scipy/matplotlib)
+        env:
+          MPLBACKEND: Agg
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet numpy scipy matplotlib
+          cd coursework/assignment3-scaling
+          python "test1.py"
+          test -s "Scaling Law.png"
+          ls -lh "Scaling Law.png"
+
+      - name: Upload demo outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-outputs
+          path: |
+            coursework/assignment3-scaling/Scaling Law.png
+          if-no-files-found: error
